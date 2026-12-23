@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import os
+import aiohttp
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +28,14 @@ STATIC = Path(__file__).parent / "static"
 
 engine = None          # EvoEngine (cloud) or RamsesEngine (local)
 BACKEND = "cloud"
+
+# ---- presence-simulation -> Away plan (with auto-revert) -------------------
+HA_API = "http://supervisor/core/api"
+PRESENCE_STATE = Path("/data/presence_state.json")
+PRESENCE_WATCH = True
+PRESENCE_ENTITY = "switch.presence_simulation"
+AWAY_PLAN = "pl_away"
+_ha_session = None     # aiohttp session for reading HA entity states
 
 
 def load_options() -> dict:
@@ -51,9 +60,12 @@ def _write(path: Path, data) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global engine, BACKEND
+    global engine, BACKEND, PRESENCE_WATCH, PRESENCE_ENTITY, AWAY_PLAN
     opt = load_options()
     BACKEND = (opt.get("backend") or "cloud").lower()
+    PRESENCE_WATCH = bool(opt.get("presence_watch", True))
+    PRESENCE_ENTITY = opt.get("presence_entity") or "switch.presence_simulation"
+    AWAY_PLAN = opt.get("away_plan") or "pl_away"
     if BACKEND == "local":
         engine = RamsesEngine(int(opt.get("location_idx", 0)))
         src = "ramses_cc (local RF)"
@@ -67,9 +79,12 @@ async def lifespan(app: FastAPI):
     except Exception as err:
         _LOGGER.error("Startup: could not connect via %s: %s", src, err)
     asyncio.create_task(_dayoff_watch())
+    asyncio.create_task(_presence_watch())
     yield
     if engine:
         await engine.close()
+    if _ha_session:
+        await _ha_session.close()
 
 
 app = FastAPI(lifespan=lifespan, title="Evo Scheduler")
@@ -117,11 +132,14 @@ async def status():
             "plan": _read(STATE, {}).get("plan"), "zones": zones}
 
 
-@app.post("/apply")
-async def apply(payload: dict = Body(...)):
+async def _do_apply(entry: dict, zone_ids=None) -> dict:
+    """Push a library plan's schedules to the controller and record it as loaded.
+
+    Shared by the /apply endpoint and the presence watcher. Per-zone failures
+    are captured (not raised) so a partial RF failure still records what stuck.
+    """
     eng = _ready()
-    entry = _lib_entry(payload.get("libraryId", ""))
-    zone_ids = payload.get("zoneIds") or list(entry.get("schedules", {}).keys())
+    zone_ids = zone_ids or list(entry.get("schedules", {}).keys())
     results = []
     for zid in zone_ids:
         sched = entry.get("schedules", {}).get(zid)
@@ -144,6 +162,13 @@ async def apply(payload: dict = Body(...)):
     if applied:
         _write(STATE, {"plan": plan})
     return {"ok": bool(applied), "results": results, "plan": plan}
+
+
+@app.post("/apply")
+async def apply(payload: dict = Body(...)):
+    _ready()
+    entry = _lib_entry(payload.get("libraryId", ""))
+    return await _do_apply(entry, payload.get("zoneIds"))
 
 
 @app.post("/boost")
@@ -358,6 +383,84 @@ async def _dayoff_watch():
         except Exception as err:
             _LOGGER.warning("day-off watch error: %s", err)
         await asyncio.sleep(300)
+
+
+# ---- presence simulation -> Away, with revert ------------------------------
+async def _ha_get_state(entity_id: str):
+    """Read a Home Assistant entity's state via the Supervisor proxy."""
+    global _ha_session
+    token = os.getenv("SUPERVISOR_TOKEN", "")
+    if not token:
+        return None
+    if _ha_session is None:
+        _ha_session = aiohttp.ClientSession(headers={"Authorization": f"Bearer {token}"})
+    try:
+        async with _ha_session.get(f"{HA_API}/states/{entity_id}") as r:
+            if r.status != 200:
+                return None
+            return await r.json()
+    except Exception as err:
+        _LOGGER.warning("presence: could not read %s: %s", entity_id, err)
+        return None
+
+
+async def _apply_plan_id(plan_id: str) -> None:
+    if not plan_id:
+        return
+    try:
+        entry = _lib_entry(plan_id)
+    except HTTPException:
+        _LOGGER.warning("presence: plan '%s' not in library — skipping", plan_id)
+        return
+    try:
+        res = await _do_apply(entry)
+        _LOGGER.info("presence: applied '%s' (%d zone(s))",
+                     entry.get("name"), res.get("plan", {}).get("zoneCount", 0))
+    except Exception as err:
+        _LOGGER.warning("presence: apply '%s' failed: %s", plan_id, err)
+
+
+async def _presence_watch():
+    """Load the Away plan while presence simulation is on; revert when it ends.
+
+    On an off->on edge of PRESENCE_ENTITY the currently-loaded plan is recorded
+    and the Away plan is applied. On an on->off edge the recorded plan is
+    re-applied. State is persisted so a restart mid-away keeps the memory and
+    does not re-trigger. Unknown/unavailable readings are ignored.
+    """
+    await asyncio.sleep(10)  # let the engine connect first
+    while True:
+        try:
+            if PRESENCE_WATCH and engine and engine.connected:
+                st = await _ha_get_state(PRESENCE_ENTITY)
+                state_val = (st or {}).get("state")
+                if state_val in ("on", "off"):
+                    cur_on = state_val == "on"
+                    pst = _read(PRESENCE_STATE, {}) or {}
+                    last = pst.get("simOn")
+                    if last is None:
+                        # first observation — sync without acting
+                        _write(PRESENCE_STATE, {"simOn": cur_on,
+                                                "prevPlanId": pst.get("prevPlanId")})
+                    elif cur_on and not last:
+                        loaded = (_read(STATE, {}) or {}).get("plan") or {}
+                        prev = loaded.get("libraryId")
+                        if prev == AWAY_PLAN:            # already Away — keep earlier memory
+                            prev = pst.get("prevPlanId")
+                        _write(PRESENCE_STATE, {"simOn": True, "prevPlanId": prev})
+                        _LOGGER.info("presence: ON — loading Away (previous plan: %s)", prev)
+                        await _apply_plan_id(AWAY_PLAN)
+                    elif last and not cur_on:
+                        prev = pst.get("prevPlanId")
+                        _write(PRESENCE_STATE, {"simOn": False, "prevPlanId": None})
+                        if prev:
+                            _LOGGER.info("presence: OFF — reverting to %s", prev)
+                            await _apply_plan_id(prev)
+                        else:
+                            _LOGGER.info("presence: OFF — no previous plan recorded")
+        except Exception as err:
+            _LOGGER.warning("presence watch error: %s", err)
+        await asyncio.sleep(30)
 
 
 app.mount("/", StaticFiles(directory=str(STATIC), html=True), name="spa")

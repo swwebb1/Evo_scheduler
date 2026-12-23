@@ -1,5 +1,5 @@
 name: Evo Scheduler
-version: "0.6.3"
+version: "0.7.0"
 slug: evo_scheduler
 description: >-
   View, store and push Evohome weekly heating schedules — a library of
@@ -23,8 +23,14 @@ options:
   username: ""
   password: ""
   location_idx: 0
+  presence_watch: true
+  presence_entity: switch.presence_simulation
+  away_plan: pl_away
 schema:
   backend: "list(cloud|local)"
   username: str?
   password: password?
   location_idx: int
+  presence_watch: bool?
+  presence_entity: str?
+  away_plan: str?

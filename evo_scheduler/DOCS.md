@@ -25,6 +25,15 @@ and overrides.
 | `username` | Your Total Connect Comfort email (same as the Evohome app) |
 | `password` | Your TCC password |
 | `location_idx` | Which location (0 for a single-home account) |
+| `backend` | `cloud` (Honeywell TCC) or `local` (ramses_cc RF dongle) |
+| `presence_watch` | Auto-load the Away plan with presence simulation (default `true`) |
+| `presence_entity` | Entity whose on/off drives it (default `switch.presence_simulation`) |
+| `away_plan` | Library plan id loaded while presence is on (default `pl_away`) |
+
+When `presence_watch` is on, turning `presence_entity` **on** loads the
+`away_plan` and remembers the plan that was loaded before; turning it **off**
+re-applies that remembered plan. The memory survives an add-on restart, so a
+restart mid-away won't re-trigger or lose the plan to revert to.
 
 Start the add-on, then open its **Web UI** (or the sidebar panel). The badge
 top-right reads **Live · TCC** once it's connected. If it can't connect, the

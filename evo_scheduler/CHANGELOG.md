@@ -1,4 +1,6 @@
 # Changelog
+## 0.7.0
+- **Presence-simulation link**: when Home Assistant's presence simulation turns on, the add-on automatically loads the **Away** plan; when it turns off, it reverts to whichever plan was loaded before. The currently-loaded plan is remembered (and survives an add-on restart), so the revert goes back to exactly where you were. Configurable in **Configuration**: `presence_watch` (on/off, default on), `presence_entity` (default `switch.presence_simulation`) and `away_plan` (default `pl_away`). Unknown/unavailable presence readings are ignored, and turning the add-on on while presence is already active does not re-trigger.
 ## 0.6.3
 - New app icon: a 3D render of the house — the left-half gable with the front entrance return (angled roof, six openings: four gable windows, a large ground-floor window and the front door), warm at the ridge and cool at the ground. (Icon only this release; the add-on logo and in-app header mark are unchanged.)
 ## 0.6.2
